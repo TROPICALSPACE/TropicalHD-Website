@@ -1,0 +1,142 @@
+import { createServerFn } from "@tanstack/react-start";
+import { z } from "zod";
+import { supabaseAdmin } from "@/integrations/supabase/client.server";
+
+const phoneRe = /^\+?[0-9\s\-]{7,20}$/;
+
+async function bumpSubmission(partnerId: string) {
+  const { data: p } = await supabaseAdmin
+    .from("partners")
+    .select("total_submissions, status")
+    .eq("id", partnerId)
+    .single();
+  await supabaseAdmin
+    .from("partners")
+    .update({
+      total_submissions: (p?.total_submissions ?? 0) + 1,
+      last_submission_at: new Date().toISOString(),
+      status: p?.status === "active" ? "active" : "active",
+    })
+    .eq("id", partnerId);
+}
+
+export const submitLead = createServerFn({ method: "POST" })
+  .inputValidator((d) =>
+    z
+      .object({
+        partnerId: z.string().uuid(),
+        client_name: z.string().trim().min(2).max(80),
+        client_phone: z.string().trim().regex(phoneRe),
+        need: z.enum(["Service", "Property"]),
+        location: z.string().trim().min(2).max(80),
+      })
+      .parse(d),
+  )
+  .handler(async ({ data }) => {
+    const phone = data.client_phone.replace(/\s/g, "");
+    const { data: dup } = await supabaseAdmin
+      .from("leads")
+      .select("id")
+      .eq("client_phone", phone)
+      .maybeSingle();
+    if (dup) throw new Error("This contact has already been submitted.");
+    const { data: lead, error } = await supabaseAdmin
+      .from("leads")
+      .insert({
+        partner_id: data.partnerId,
+        client_name: data.client_name,
+        client_phone: phone,
+        need: data.need,
+        location: data.location,
+      })
+      .select("id")
+      .single();
+    if (error) throw new Error(error.message);
+    await supabaseAdmin.from("deals").insert({
+      partner_id: data.partnerId,
+      source: "lead",
+      source_id: lead.id,
+    });
+    await bumpSubmission(data.partnerId);
+    return { ok: true, id: lead.id };
+  });
+
+export const submitProperty = createServerFn({ method: "POST" })
+  .inputValidator((d) =>
+    z
+      .object({
+        partnerId: z.string().uuid(),
+        property_type: z.string().trim().min(2).max(60),
+        location: z.string().trim().min(2).max(80),
+        price: z.number().nonnegative(),
+        description: z.string().trim().min(5).max(2000),
+        commission: z.string().trim().max(80).optional().default(""),
+        image_urls: z.array(z.string().url()).max(8).default([]),
+      })
+      .parse(d),
+  )
+  .handler(async ({ data }) => {
+    const { data: row, error } = await supabaseAdmin
+      .from("properties")
+      .insert({
+        partner_id: data.partnerId,
+        property_type: data.property_type,
+        location: data.location,
+        price: data.price,
+        description: data.description,
+        commission: data.commission,
+        image_urls: data.image_urls,
+      })
+      .select("id")
+      .single();
+    if (error) throw new Error(error.message);
+    await supabaseAdmin.from("deals").insert({
+      partner_id: data.partnerId,
+      source: "property",
+      source_id: row.id,
+    });
+    await bumpSubmission(data.partnerId);
+    return { ok: true, id: row.id };
+  });
+
+export const myItems = createServerFn({ method: "POST" })
+  .inputValidator((d) => z.object({ partnerId: z.string().uuid() }).parse(d))
+  .handler(async ({ data }) => {
+    const [leads, properties] = await Promise.all([
+      supabaseAdmin
+        .from("leads")
+        .select("id, client_name, need, location, status, created_at")
+        .eq("partner_id", data.partnerId)
+        .order("created_at", { ascending: false }),
+      supabaseAdmin
+        .from("properties")
+        .select("id, property_type, location, price, status, image_urls, created_at")
+        .eq("partner_id", data.partnerId)
+        .order("created_at", { ascending: false }),
+    ]);
+    return { leads: leads.data ?? [], properties: properties.data ?? [] };
+  });
+
+export const uploadPropertyImage = createServerFn({ method: "POST" })
+  .inputValidator((d) =>
+    z
+      .object({
+        partnerId: z.string().uuid(),
+        filename: z.string().min(1).max(120),
+        contentType: z.string().min(1).max(80),
+        base64: z.string().min(1),
+      })
+      .parse(d),
+  )
+  .handler(async ({ data }) => {
+    const buf = Buffer.from(data.base64, "base64");
+    if (buf.length > 5 * 1024 * 1024) throw new Error("Image too large (max 5MB).");
+    const safe = data.filename.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const path = `${data.partnerId}/${Date.now()}-${safe}`;
+    const { error } = await supabaseAdmin.storage
+      .from("property-images")
+      .upload(path, buf, { contentType: data.contentType, upsert: false });
+    if (error) throw new Error(error.message);
+    const { data: pub } = supabaseAdmin.storage.from("property-images").getPublicUrl(path);
+    return { url: pub.publicUrl };
+  });
